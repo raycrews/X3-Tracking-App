@@ -69,6 +69,16 @@ jobs:
         run: npm run tauri -- build --bundles ${{ matrix.bundles }} ${{ matrix.extra_args }}
         working-directory: app
 
+      - name: Verify the macOS app icon
+        if: matrix.platform == 'macos'
+        working-directory: app/src-tauri
+        run: |
+          set -euo pipefail
+          app="target/universal-apple-darwin/release/bundle/macos/X3 Workout Tracker.app"
+          icon=$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")
+          test -n "$icon"
+          cmp icons/icon.icns "$app/Contents/Resources/${icon%.icns}.icns"
+
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
         with:

@@ -6,7 +6,7 @@ This file documents macOS builds for X3 Workout Tracker.
 
 Use this project on macOS to build the `.app` bundle and `.dmg` installer for X3 Workout Tracker.
 
-The manual Build Packages workflow packages a universal DMG for Apple silicon and Intel. It does not launch the app or test the DMG. The release has no Developer ID signature or Apple notarization.
+The manual Build Packages workflow packages a universal DMG for Apple silicon and Intel. It checks that the app bundle references and contains the X3 icon from `app/src-tauri/icons/icon.icns`. It does not launch the app or test the DMG. The release has no Developer ID signature or Apple notarization.
 
 ## Build Requirements
 
@@ -50,7 +50,7 @@ app/src-tauri/target/universal-apple-darwin/release/bundle/dmg/
 ## Desktop verification
 
 On a Mac, open the DMG and drag X3 Workout Tracker to Applications.
-Launch the installed app and check its version in Settings. macOS may
+Launch the installed app, check its orange X icon in Finder and the Dock, and verify the version in Settings. macOS may
 request approval for an unverified developer.
 
 Create a disposable CSV. Add a custom exercise, record reps, rename the
