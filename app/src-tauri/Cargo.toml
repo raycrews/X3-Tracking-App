@@ -1,6 +1,6 @@
 [package]
 name = "x3-workout-tracker"
-version = "0.1.0"
+version = "0.2.0"
 description = "Offline-first X3 workout tracker"
 authors = ["X3 Workout Tracker"]
 edition = "2021"
@@ -15,5 +15,9 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 csv = "1"
 serde = { version = "1", features = ["derive"] }
+tempfile = "3"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

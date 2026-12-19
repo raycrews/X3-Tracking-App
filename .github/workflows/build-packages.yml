@@ -3,6 +3,9 @@ name: Build Packages
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build ${{ matrix.platform }}
@@ -21,10 +24,9 @@ jobs:
           - platform: macos
             os: macos-latest
             bundles: app,dmg
+            extra_args: --target universal-apple-darwin
             artifact_name: x3-workout-tracker-macos
-            artifact_path: |
-              app/src-tauri/target/release/bundle/dmg/*.dmg
-              app/src-tauri/target/release/bundle/macos/*.app
+            artifact_path: app/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
           - platform: linux
             os: ubuntu-24.04
             bundles: deb
@@ -45,6 +47,10 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install both macOS architectures
+        if: matrix.platform == 'macos'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
       - name: Install Linux dependencies
         if: matrix.platform == 'linux'
         run: |
@@ -60,7 +66,7 @@ jobs:
         working-directory: app
 
       - name: Build package
-        run: npm run tauri -- build --bundles ${{ matrix.bundles }}
+        run: npm run tauri -- build --bundles ${{ matrix.bundles }} ${{ matrix.extra_args }}
         working-directory: app
 
       - name: Upload package artifact
@@ -68,4 +74,5 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_path }}
+          retention-days: 1
           if-no-files-found: error

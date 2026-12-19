@@ -14,7 +14,8 @@ npm run tauri -- build --bundles deb
 
 cd "$SCRIPT_DIR/flatpak"
 flatpak-builder --force-clean --repo="$REPO_DIR" "$BUILD_DIR" "$MANIFEST"
-flatpak build-bundle "$REPO_DIR" "$BUNDLE_PATH" com.x3workout.tracker
+flatpak build-bundle "$REPO_DIR" "$BUNDLE_PATH" com.x3workout.tracker \
+  --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
 
 echo "Built Flatpak bundle: $BUNDLE_PATH"
 echo "Install with: flatpak install --user --reinstall '$BUNDLE_PATH'"

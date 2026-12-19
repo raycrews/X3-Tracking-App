@@ -4,27 +4,9 @@ This folder is intended to be the single source repository for X3 Workout Tracke
 
 ## Before Publishing
 
-Choose an open-source license and add it as `LICENSE`.
-
-Common options:
-
-- MIT: simple and permissive.
-- Apache-2.0: permissive, with explicit patent language.
-- GPL-3.0: requires derivative works to stay open-source under the same license.
-
-## Git Command Flow
-
-From the repository root:
-
-```bash
-git init -b main
-git add .
-git commit -m "Initial X3 Workout Tracker source"
-git remote add origin https://github.com/YOUR-USERNAME/YOUR-REPOSITORY.git
-git push -u origin main
-```
-
-Replace the remote URL with the repository URL GitHub gives you.
+Keep the app version in sync across npm, Cargo, Tauri, and the Flatpak
+manifest and release metadata. Review the diff and run the tests before
+pushing the shared project. Exclude local workout files and build outputs.
 
 ## Release Files
 
@@ -34,4 +16,4 @@ Do not commit generated installers or bundles. Put these files on the GitHub Rel
 - Linux `.flatpak`, `.deb`, `.AppImage`, `.rpm`
 - macOS `.dmg` or `.app`
 
-The manual GitHub Actions workflow in `.github/workflows/build-packages.yml` can build Windows, macOS, and Linux Debian artifacts after the project is pushed.
+The manual GitHub Actions workflow in `.github/workflows/build-packages.yml` packages Windows, macOS and Debian artifacts. Build the Flatpak using `build-flatpak.sh` at the same commit. Attach the installers and checksums to a draft release targeting that commit. Verify on the actual desktops before publishing.

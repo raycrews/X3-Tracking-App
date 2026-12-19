@@ -6,10 +6,7 @@ This file documents macOS builds for X3 Workout Tracker.
 
 Use this project on macOS to build the `.app` bundle and `.dmg` installer for X3 Workout Tracker.
 
-The app source is the same Tauri application used by the Windows and Linux builds. This copy is configured for macOS bundle targets:
-
-- `app`
-- `dmg`
+The manual Build Packages workflow packages a universal DMG for Apple silicon and Intel. It does not launch the app or test the DMG. The release has no Developer ID signature or Apple notarization.
 
 ## Build Requirements
 
@@ -39,19 +36,24 @@ From the repository root on macOS:
 ```bash
 cd app
 npm ci
-npm run build
-npm run tauri -- build
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+npm run tauri -- build --bundles app,dmg --target universal-apple-darwin
 ```
 
 Tauri should create macOS build artifacts under:
 
 ```text
-app/src-tauri/target/release/bundle/macos/
-app/src-tauri/target/release/bundle/dmg/
+app/src-tauri/target/universal-apple-darwin/release/bundle/macos/
+app/src-tauri/target/universal-apple-darwin/release/bundle/dmg/
 ```
 
-## Notes
+## Desktop verification
 
-This project cannot produce a real macOS `.dmg` on Windows. It must be built on macOS.
+On a Mac, open the DMG and drag X3 Workout Tracker to Applications.
+Launch the installed app and check its version in Settings. macOS may
+request approval for an unverified developer.
 
-For distribution outside your own machine, macOS may require code signing and notarization. That can be added later once the app is otherwise final.
+Create a disposable CSV. Add a custom exercise, record reps, rename the
+exercise and move it. Wait for Saved, quit, reopen and confirm the name,
+order and history persist. Keep your main workout file separate until the
+test succeeds.

@@ -1,17 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { open, save, confirm } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./styles.css";
+import { version as appVersion } from "../package.json";
+import { addExercise, enabledExercises, moveExercise, normalizeExercises, reconcileExerciseSelection, renameExercise } from "./exercises.js";
 
 const APP_PATH_KEY = "x3-tracker-data-file";
 const THEME_KEY = "x3-tracker-theme";
 const HISTORY_RANGE_KEY = "x3-tracker-history-range";
 const PREVIEW_DATA_KEY = "x3-tracker-browser-preview";
 const isTauri = "__TAURI_INTERNALS__" in window;
-
-const workouts = {
-  push: ["Chest Press", "Tricep Press", "Overhead Press", "Front Squats"],
-  pull: ["Deadlift", "Bicep Curl", "Bent Row", "Calf Raise"],
-};
 
 const defaultBands = [
   "White Short",
@@ -59,11 +57,17 @@ const state = {
   settingsOpen: false,
   settingsSection: "csv",
   editingKey: null,
+  exerciseRename: null,
   saveTimer: null,
+  editVersion: 0,
+  savedVersion: 0,
+  savePromise: null,
+  saveError: null,
+  fileBusy: false,
 };
 
 function emptyDocument() {
-  return { workouts: [], bands: [...defaultBands] };
+  return { workouts: [], bands: [...defaultBands], exercises: normalizeExercises() };
 }
 
 function normalizeDocument(document) {
@@ -75,6 +79,7 @@ function normalizeDocument(document) {
   return {
     workouts: document.workouts || [],
     bands: bands.length ? bands : [...defaultBands],
+    exercises: normalizeExercises(document.exercises),
   };
 }
 
@@ -265,66 +270,125 @@ function setStatus(status, message) {
 }
 
 function scheduleSave() {
-  if (!state.path || state.status === "conflict") return;
+  if (!state.path) return;
+  state.editVersion++;
   clearTimeout(state.saveTimer);
+  if (state.saveError === "conflict") return;
+  // The running loop will pick up the latest document after its current write.
+  if (state.savePromise) {
+    setStatus("saving", "Saving... Newer changes pending");
+    return;
+  }
   setStatus("dirty", "Unsaved changes");
   state.saveTimer = setTimeout(persistDocument, 450);
 }
 
-async function persistDocument() {
-  if (!state.path || state.status === "conflict") return;
-  state.document = normalizeDocument(state.document);
-  setStatus("saving", "Saving...");
+function hasPendingEdits() {
+  return state.editVersion !== state.savedVersion || Boolean(state.savePromise);
+}
+
+function persistDocument() {
+  clearTimeout(state.saveTimer);
+  state.saveTimer = null;
+  if (state.savePromise) return state.savePromise;
+  if (state.saveError === "conflict") return Promise.resolve(false);
+  if (!state.path || !hasPendingEdits()) return Promise.resolve(true);
+  state.savePromise = drainSaves().finally(() => { state.savePromise = null; });
+  return state.savePromise;
+}
+
+async function drainSaves() {
   try {
-    const result = await callBackend("save_data_file", {
-      path: state.path,
-      document: state.document,
-      expectedRevision: state.revision,
-    });
-    state.revision = result.revision;
-    setStatus("saved", "Saved");
-  } catch (error) {
-    const message = String(error);
-    if (message.includes("changed on another computer")) {
-      setStatus("conflict", message);
-    } else {
-      setStatus("error", message);
+    while (state.editVersion !== state.savedVersion) {
+      const version = state.editVersion;
+      // Snapshot nested workout/exercise objects so later edits cannot mutate
+      // an in-flight request, even with a delayed transport.
+      const document = JSON.parse(JSON.stringify(normalizeDocument(state.document)));
+      setStatus("saving", "Saving...");
+      const result = await callBackend("save_data_file", {
+        path: state.path, document, expectedRevision: state.revision,
+      });
+      state.revision = result.revision;
+      // Migrate a previously stored portal alias only after a successful save.
+      if (result.path) {
+        state.path = result.path;
+        localStorage.setItem(APP_PATH_KEY, state.path);
+      }
+      state.savedVersion = version;
     }
+    state.saveError = null;
+    setStatus("saved", "Saved");
+    return true;
+  } catch (error) {
+    state.saveError = String(error).includes("changed on another computer") ? "conflict" : "error";
+    setStatus(state.saveError, `Unsaved changes. ${String(error)}`);
+    return false;
   }
 }
 
-async function loadDataFile(path) {
-  clearTimeout(state.saveTimer);
+async function withFileOperation(operation) {
+  if (state.fileBusy) return false;
+  state.fileBusy = true;
+  document.querySelector("#app").inert = true;
   try {
-    const result = await callBackend("load_data_file", { path });
-    state.path = path;
-    state.revision = result.revision;
-    state.document = normalizeDocument(result.document);
-    localStorage.setItem(APP_PATH_KEY, path);
-    setStatus("saved", "Saved");
-    render();
+    return await operation();
   } catch (error) {
-    setStatus("error", String(error));
+    setStatus(state.saveError || "error", `${hasPendingEdits() ? "Unsaved changes. " : ""}${String(error)}`);
     render();
+    return false;
+  } finally {
+    state.fileBusy = false;
+    document.querySelector("#app").inert = false;
   }
+}
+
+function activateDataFile(path, result) {
+  state.path = result.path || path;
+  state.revision = result.revision;
+  state.document = normalizeDocument(result.document);
+  state.editingKey = null;
+  state.exerciseRename = null;
+  state.editVersion = state.savedVersion = 0;
+  state.saveError = null;
+  localStorage.setItem(APP_PATH_KEY, state.path);
+  setStatus("saved", "Saved");
+  render();
+}
+
+async function loadDataFile(path, discard = false) {
+  return withFileOperation(async () => {
+    if (discard && hasPendingEdits()) {
+      const message = "Reloading discards your unsaved changes. Export a copy first if you need to keep them. Discard changes and reload?";
+      const accepted = isTauri ? await confirm(message, { title: "Discard unsaved changes?", kind: "warning" }) : window.confirm(message);
+      if (!accepted) return false;
+      clearTimeout(state.saveTimer);
+      if (state.savePromise) await state.savePromise;
+    } else if (!await persistDocument()) return false;
+    const result = await callBackend("load_data_file", { path });
+    activateDataFile(path, result);
+    return true;
+  });
 }
 
 async function createDataFile() {
-  const path = await chooseSavePath("Create X3 workout CSV", "x3-workouts.csv");
-  if (!path) return;
-  state.document = emptyDocument();
-  state.revision = null;
-  state.path = path;
-  await persistDocument();
-  if (state.status === "saved") {
-    localStorage.setItem(APP_PATH_KEY, path);
-    render();
-  }
+  return withFileOperation(async () => {
+    const path = await chooseSavePath("Create X3 workout CSV", "x3-workouts.csv");
+    if (!path || !await persistDocument()) return false;
+    const document = emptyDocument();
+    const result = await callBackend("create_data_file", { path, document });
+    activateDataFile(path, { ...result, document });
+    return true;
+  });
 }
 
 async function openDataFile() {
-  const path = await chooseOpenPath();
-  if (path) await loadDataFile(path);
+  return withFileOperation(async () => {
+    const path = await chooseOpenPath();
+    if (!path || !await persistDocument()) return false;
+    const result = await callBackend("load_data_file", { path });
+    activateDataFile(path, result);
+    return true;
+  });
 }
 
 async function exportCopy() {
@@ -332,11 +396,32 @@ async function exportCopy() {
   const path = await chooseSavePath("Export a CSV copy", "x3-workouts-backup.csv");
   if (!path) return;
   try {
-    await callBackend("export_data_file", { path, document: state.document });
-    setStatus("saved", "Exported CSV copy");
+    await callBackend("export_data_file", { path, document: JSON.parse(JSON.stringify(state.document)) });
+    setStatus(state.status, `${state.statusMessage} — Exported CSV copy`);
   } catch (error) {
-    setStatus("error", String(error));
+    setStatus(state.saveError || "error", `${hasPendingEdits() ? "Unsaved changes. " : ""}${String(error)}`);
   }
+}
+
+function isDocumentPortalPath(path) {
+  return /^\/run\/(?:user\/\d+|flatpak)\/doc(?:\/|$)/.test(path || "");
+}
+
+async function saveRecoveryCopy(path) {
+  return withFileOperation(async () => {
+    // This explicit recovery action avoids an older portal's picker alias. It
+    // creates a new file; it never retries a failed write against the live CSV.
+    if (!path.startsWith("/") || isDocumentPortalPath(path)) {
+      throw new Error("Enter an absolute host path outside the document portal, with a new CSV filename.");
+    }
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+    if (state.savePromise) await state.savePromise;
+    const document = JSON.parse(JSON.stringify(state.document));
+    const result = await callBackend("create_data_file", { path, document });
+    activateDataFile(path, { ...result, document });
+    return true;
+  });
 }
 
 async function chooseOpenPath() {
@@ -368,7 +453,10 @@ async function browserPreviewBackend(command, args) {
     const stored = JSON.parse(localStorage.getItem(PREVIEW_DATA_KEY) || "null");
     return stored || { document: emptyDocument(), revision: "preview-0" };
   }
-  if (command === "save_data_file") {
+  if (command === "save_data_file" || command === "create_data_file") {
+    if (command === "create_data_file" && localStorage.getItem(PREVIEW_DATA_KEY)) {
+      throw new Error("A preview CSV already exists. Open it instead.");
+    }
     const revision = `preview-${Date.now()}`;
     const stored = { document: args.document, revision };
     localStorage.setItem(PREVIEW_DATA_KEY, JSON.stringify(stored));
@@ -413,7 +501,9 @@ function renderBandOptions(selectedBand) {
 }
 
 function renderExerciseCards() {
-  return workouts[state.currentDay]
+  const exercises = enabledExercises(state.document, state.currentDay);
+  if (!exercises.length) return `<div class="empty-history">No enabled exercises for this day. Enable or add an exercise in Settings &gt; Exercises.</div>`;
+  return exercises
     .map((exercise, index) => {
       const entry = getEntry(state.date, state.currentDay, exercise);
       const isOpen = exercise === state.selectedExercise;
@@ -503,6 +593,7 @@ function renderHistoryLegacy() {
 }
 
 function renderHistory() {
+  if (!state.selectedExercise) return `<div class="empty-history">Enable or add an exercise to view its history. Saved workouts are kept when an exercise is turned off.</div>`;
   const history = historyFor(state.selectedExercise);
   if (!history.length) {
     return `<div class="empty-history">No saved reps yet for <strong>${escapeHtml(state.selectedExercise)}</strong>.</div>`;
@@ -575,7 +666,7 @@ function renderSettings() {
       <section class="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
         <div class="modal-header">
           <div>
-            <p class="eyebrow">App settings</p>
+            <p class="eyebrow">X3 Tracker v${appVersion}</p>
             <h2 id="settings-title">Settings</h2>
           </div>
           <button class="icon-button" type="button" aria-label="Close settings" data-action="close-settings">&times;</button>
@@ -585,9 +676,11 @@ function renderSettings() {
             <button type="button" data-action="show-settings-section" data-section="csv" class="${state.settingsSection === "csv" ? "active" : ""}">Workout CSV</button>
             <button type="button" data-action="show-settings-section" data-section="history" class="${state.settingsSection === "history" ? "active" : ""}">History</button>
             <button type="button" data-action="show-settings-section" data-section="bands" class="${state.settingsSection === "bands" ? "active" : ""}" ${hasFile ? "" : "disabled"}>Bands</button>
+            <button type="button" data-action="show-settings-section" data-section="exercises" class="${state.settingsSection === "exercises" ? "active" : ""}" ${hasFile ? "" : "disabled"}>Exercises</button>
             <button type="button" data-action="show-settings-section" data-section="theme" class="${state.settingsSection === "theme" ? "active" : ""}">Theme</button>
           </nav>
           <div class="settings-content">
+            <div class="save-status ${state.status}" data-save-status role="status">${escapeHtml(state.statusMessage)}</div>
             ${renderSettingsSection()}
           </div>
         </div>
@@ -596,14 +689,69 @@ function renderSettings() {
   `;
 }
 
+function renderExerciseRename(day, exercise) {
+  const draft = state.exerciseRename;
+  if (!draft || draft.day !== day || draft.name !== exercise.name) return "";
+  return `
+    <form data-rename-exercise="${day}" class="rename-exercise-form">
+      <label class="field"><span>New name for ${escapeHtml(exercise.name)}</span>
+        <input name="exerciseName" type="text" data-rename-name value="${escapeHtml(draft.value)}" autocomplete="off" aria-describedby="rename-exercise-error" />
+      </label>
+      <div class="exercise-order-controls">
+        <button class="primary-button" type="submit">Save</button>
+        <button class="secondary-button" type="button" data-action="cancel-exercise-rename">Cancel</button>
+      </div>
+      <p id="rename-exercise-error" class="danger exercise-error" role="alert">${escapeHtml(draft.error)}</p>
+    </form>`;
+}
+
+function renderExerciseRenameChange(selector) {
+  const scrollTop = document.querySelector(".settings-modal")?.scrollTop;
+  render();
+  const modal = document.querySelector(".settings-modal");
+  if (modal) modal.scrollTop = scrollTop;
+  document.querySelector(selector)?.focus();
+}
+
 function renderSettingsSection() {
+  if (state.settingsSection === "exercises") {
+    return `
+      <section class="settings-section">
+        <h3>Exercises</h3>
+        <p class="modal-copy">Exercise lists and their order are saved automatically in your CSV. Use Edit, then Save to rename an exercise and its history for that day, or Cancel to discard the name change. Use Move Up and Move Down to reorder each day. Turning an exercise off keeps its place and all its workout history.</p>
+        ${["push", "pull"].map((day) => `
+          <section class="exercise-settings-day" aria-labelledby="${day}-exercises-title">
+            <h4 id="${day}-exercises-title">${day === "push" ? "Push" : "Pull"} Days</h4>
+            ${state.document.exercises[day].map((exercise, index) => `
+              <div class="exercise-setting-row">
+                <label class="exercise-setting-toggle">
+                  <span>${escapeHtml(exercise.name)}</span>
+                  <input type="checkbox" role="switch" data-action="toggle-exercise" data-day="${day}" data-exercise-index="${index}" ${exercise.enabled ? "checked" : ""} />
+                </label>
+                <div class="exercise-order-controls">
+                  <button class="secondary-button" type="button" data-action="edit-exercise" data-day="${day}" data-exercise-index="${index}" aria-label="Edit: ${escapeHtml(exercise.name)} (${day} day)">Edit</button>
+                  <button class="secondary-button" type="button" data-action="move-exercise" data-day="${day}" data-exercise-index="${index}" data-direction="-1" aria-label="Move Up: ${escapeHtml(exercise.name)} (${day} day)" ${index === 0 ? "disabled" : ""}>Move Up</button>
+                  <button class="secondary-button" type="button" data-action="move-exercise" data-day="${day}" data-exercise-index="${index}" data-direction="1" aria-label="Move Down: ${escapeHtml(exercise.name)} (${day} day)" ${index === state.document.exercises[day].length - 1 ? "disabled" : ""}>Move Down</button>
+                </div>
+                ${renderExerciseRename(day, exercise)}
+              </div>
+            `).join("")}
+            <form data-add-exercise="${day}" class="add-exercise-form">
+              <label class="field"><span>New ${day} exercise</span><input name="exerciseName" type="text" required autocomplete="off" /></label>
+              <button class="secondary-button" type="submit">Add exercise</button>
+              <p class="danger exercise-error" role="alert"></p>
+            </form>
+          </section>
+        `).join("")}
+      </section>`;
+  }
   if (state.settingsSection === "csv") {
     const shownPath = state.path || "No CSV selected";
     return `
       <section class="settings-section">
         <p class="eyebrow">Storage</p>
         <h3>Workout CSV</h3>
-        <p class="modal-copy">Choose the spreadsheet file that stores your workout history and shared band settings.</p>
+        <p class="modal-copy">Choose the spreadsheet file that stores your workout history, exercises, and shared band settings.</p>
         <div class="csv-settings-card">
           <span class="file-label">Current CSV</span>
           <strong title="${escapeHtml(shownPath)}">${escapeHtml(shownPath)}</strong>
@@ -613,6 +761,13 @@ function renderSettingsSection() {
           <button class="secondary-button" type="button" data-action="open-file">Open CSV</button>
           <button class="secondary-button" type="button" data-action="export-copy" ${state.path ? "" : "disabled"}>Export copy</button>
         </div>
+        ${isDocumentPortalPath(state.path) && state.saveError ? `
+          <form data-recovery-copy class="csv-settings-card">
+            <p class="modal-copy">If the file picker cannot access the original folder, enter a full host path to save your current edits as a new CSV and use that copy. The existing CSV is preserved.</p>
+            <label class="field"><span>New recovery CSV path</span><input name="recoveryPath" type="text" required autocomplete="off" placeholder="/home/your-name/x3-workouts-recovery.csv" /></label>
+            <button class="secondary-button" type="submit">Save recovery copy and use it</button>
+          </form>
+        ` : ""}
       </section>
     `;
   }
@@ -672,6 +827,7 @@ function renderSettingsSection() {
 }
 
 function render() {
+  reconcileExerciseSelection(state);
   document.documentElement.dataset.theme = state.theme;
   const hasFile = Boolean(state.path);
   document.querySelector("#app").innerHTML = `
@@ -681,10 +837,10 @@ function render() {
         <h1>X3 Tracker</h1>
       </div>
       <div class="header-actions">
-        <div class="save-status ${state.status}" id="save-status">
+        <div class="save-status ${state.status}" id="save-status" data-save-status role="status">
           <span class="status-dot"></span>
           <span>${escapeHtml(state.statusMessage)}</span>
-          ${state.status === "conflict" ? `<button class="status-action" type="button" data-action="reload-file">Reload file</button>` : ""}
+          ${renderSaveActions()}
         </div>
         <button class="menu-button" type="button" data-action="open-settings" aria-label="Open settings" aria-expanded="${state.settingsOpen}">
           <span></span>
@@ -724,7 +880,7 @@ function render() {
                 <div class="panel-heading history-heading">
                   <div>
                     <p class="eyebrow">${historyLabel()}</p>
-                    <h2>${escapeHtml(state.selectedExercise)} History</h2>
+                    <h2>${state.selectedExercise ? `${escapeHtml(state.selectedExercise)} History` : "History"}</h2>
                   </div>
                   <span class="history-count">${historyFor(state.selectedExercise).length} of ${totalHistoryFor(state.selectedExercise)} entries</span>
                 </div>
@@ -749,15 +905,21 @@ function render() {
   `;
 }
 
+function renderSaveActions() {
+  if (state.saveError === "conflict") return `<button class="status-action" type="button" data-action="reload-file">Reload file</button>`;
+  if (state.saveError === "error") return `<button class="status-action" type="button" data-action="retry-save">Retry save</button>`;
+  return "";
+}
+
 function renderStatus() {
-  const status = document.querySelector("#save-status");
-  if (!status) return;
-  status.className = `save-status ${state.status}`;
-  status.innerHTML = `
-    <span class="status-dot"></span>
-    <span>${escapeHtml(state.statusMessage)}</span>
-    ${state.status === "conflict" ? `<button class="status-action" type="button" data-action="reload-file">Reload file</button>` : ""}
-  `;
+  for (const status of document.querySelectorAll("[data-save-status]")) {
+    status.className = `save-status ${state.status}`;
+    status.innerHTML = `
+      <span class="status-dot"></span>
+      <span>${escapeHtml(state.statusMessage)}</span>
+      ${renderSaveActions()}
+    `;
+  }
 }
 
 function updateHistoryPanel() {
@@ -768,7 +930,7 @@ function updateHistoryPanel() {
       <div class="panel-heading history-heading">
         <div>
           <p class="eyebrow">${historyLabel()}</p>
-          <h2>${escapeHtml(state.selectedExercise)} History</h2>
+          <h2>${state.selectedExercise ? `${escapeHtml(state.selectedExercise)} History` : "History"}</h2>
         </div>
         <span class="history-count">${historyFor(state.selectedExercise).length} of ${totalHistoryFor(state.selectedExercise)} entries</span>
       </div>
@@ -778,6 +940,7 @@ function updateHistoryPanel() {
 }
 
 document.addEventListener("click", async (event) => {
+  if (state.fileBusy) return;
   const control = event.target.closest("[data-action]");
   if (!control) return;
   const action = control.dataset.action;
@@ -785,12 +948,13 @@ document.addEventListener("click", async (event) => {
   if (action === "new-file") await createDataFile();
   if (action === "open-file") await openDataFile();
   if (action === "export-copy") await exportCopy();
-  if (action === "reload-file" && state.path) await loadDataFile(state.path);
+  if (action === "reload-file" && state.path) await loadDataFile(state.path, true);
+  if (action === "retry-save") await persistDocument();
   if (action === "edit-history-entry") selectHistoryEntry(control.dataset.entryKey);
 
   if (action === "set-day") {
     state.currentDay = control.dataset.day;
-    state.selectedExercise = workouts[state.currentDay][0];
+    state.selectedExercise = enabledExercises(state.document, state.currentDay)[0] || null;
     state.editingKey = null;
     render();
   }
@@ -806,11 +970,41 @@ document.addEventListener("click", async (event) => {
   }
   if (action === "close-settings" && event.target === control) {
     state.settingsOpen = false;
+    state.exerciseRename = null;
     render();
   }
   if (action === "show-settings-section") {
+    if (state.settingsSection !== control.dataset.section) state.exerciseRename = null;
     state.settingsSection = control.dataset.section;
     render();
+  }
+  if (action === "edit-exercise") {
+    const { day } = control.dataset;
+    const exercise = state.document.exercises[day][Number(control.dataset.exerciseIndex)];
+    state.exerciseRename = { day, name: exercise.name, value: exercise.name, error: "" };
+    renderExerciseRenameChange("[data-rename-name]");
+  }
+  if (action === "cancel-exercise-rename") {
+    const draft = state.exerciseRename;
+    if (!draft) return;
+    const index = state.document.exercises[draft.day].findIndex(({ name }) => name === draft.name);
+    state.exerciseRename = null;
+    renderExerciseRenameChange(`[data-action="edit-exercise"][data-day="${draft.day}"][data-exercise-index="${index}"]`);
+  }
+  if (action === "move-exercise") {
+    const { day } = control.dataset;
+    const index = Number(control.dataset.exerciseIndex);
+    const direction = Number(control.dataset.direction);
+    if (!moveExercise(state.document, day, index, direction)) return;
+    const scrollTop = document.querySelector(".settings-modal")?.scrollTop;
+    scheduleSave();
+    render();
+    const modal = document.querySelector(".settings-modal");
+    if (modal) modal.scrollTop = scrollTop;
+    const target = index + direction;
+    // Keep keyboard focus on the moved exercise, switching direction at an edge.
+    const focusDirection = target === 0 ? 1 : target === state.document.exercises[day].length - 1 ? -1 : direction;
+    document.querySelector(`[data-action="move-exercise"][data-day="${day}"][data-exercise-index="${target}"][data-direction="${focusDirection}"]`)?.focus();
   }
   if (action === "add-band") {
     state.document.bands.push("New band");
@@ -825,7 +1019,11 @@ document.addEventListener("click", async (event) => {
 });
 
 document.addEventListener("input", (event) => {
+  if (state.fileBusy) return;
   const input = event.target;
+  if (input.dataset.renameName !== undefined && state.exerciseRename) {
+    state.exerciseRename.value = input.value;
+  }
   if (input.dataset.field) updateEntry(input.dataset.exercise, input.dataset.field, input.value);
   if (input.dataset.bandIndex !== undefined) {
     const index = Number(input.dataset.bandIndex);
@@ -840,7 +1038,14 @@ document.addEventListener("input", (event) => {
 });
 
 document.addEventListener("change", (event) => {
+  if (state.fileBusy) return;
   const input = event.target;
+  if (input.dataset.action === "toggle-exercise") {
+    state.document.exercises[input.dataset.day][Number(input.dataset.exerciseIndex)].enabled = input.checked;
+    scheduleSave();
+    render();
+    document.querySelector(`[data-action="toggle-exercise"][data-day="${input.dataset.day}"][data-exercise-index="${input.dataset.exerciseIndex}"]`)?.focus();
+  }
   if (input.dataset.action === "change-date") {
     changeWorkoutDate(input.value);
   }
@@ -856,18 +1061,71 @@ document.addEventListener("change", (event) => {
   }
 });
 
+document.addEventListener("submit", async (event) => {
+  if (state.fileBusy) { event.preventDefault(); return; }
+  const form = event.target.closest("[data-add-exercise], [data-rename-exercise], [data-recovery-copy]");
+  if (!form) return;
+  event.preventDefault();
+  if (form.dataset.recoveryCopy !== undefined) {
+    await saveRecoveryCopy(form.elements.recoveryPath.value.trim());
+    return;
+  }
+  if (form.dataset.renameExercise !== undefined) {
+    const draft = state.exerciseRename;
+    if (!draft || draft.day !== form.dataset.renameExercise) return;
+    draft.value = form.elements.exerciseName.value;
+    try {
+      const index = state.document.exercises[draft.day].findIndex(({ name }) => name === draft.name);
+      if (renameExercise(state, draft.day, draft.name, draft.value)) scheduleSave();
+      state.exerciseRename = null;
+      renderExerciseRenameChange(`[data-action="edit-exercise"][data-day="${draft.day}"][data-exercise-index="${index}"]`);
+    } catch (error) {
+      draft.error = error.message;
+      form.querySelector(".exercise-error").textContent = error.message;
+    }
+    return;
+  }
+  const day = form.dataset.addExercise;
+  try {
+    addExercise(state.document, day, form.elements.exerciseName.value);
+    scheduleSave();
+    render();
+    document.querySelector(`[data-add-exercise="${day}"] input`).focus();
+  } catch (error) {
+    form.querySelector(".exercise-error").textContent = error.message;
+  }
+});
+
 document.addEventListener("keydown", (event) => {
+  if (state.fileBusy) return;
   const control = event.target.closest('[data-action="edit-history-entry"]');
   if (!control || (event.key !== "Enter" && event.key !== " ")) return;
   event.preventDefault();
   selectHistoryEntry(control.dataset.entryKey);
 });
 
+async function handleCloseRequested(event) {
+  // Prevent closure synchronously; destroy only after every queued write succeeds.
+  event.preventDefault();
+  await withFileOperation(async () => {
+    if (!await persistDocument()) return false;
+    await getCurrentWindow().destroy();
+    return true;
+  });
+}
+
 async function initialize() {
+  window.addEventListener("beforeunload", (event) => {
+    if (hasPendingEdits() || state.fileBusy) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
   if (!isTauri) {
     await loadDataFile("Browser preview CSV");
     return;
   }
+  await getCurrentWindow().onCloseRequested(handleCloseRequested);
   const recentPath = localStorage.getItem(APP_PATH_KEY);
   if (recentPath) await loadDataFile(recentPath);
   else render();

@@ -21,7 +21,7 @@ modules:
     buildsystem: simple
     sources:
       - type: file
-        path: ../app/src-tauri/target/release/bundle/deb/X3 Workout Tracker_0.1.0_amd64.deb
+        path: ../app/src-tauri/target/release/bundle/deb/X3 Workout Tracker_0.2.0_amd64.deb
         only-arches: [x86_64]
       - type: file
         path: com.x3workout.tracker.desktop
@@ -40,7 +40,7 @@ modules:
         path: ../app/src-tauri/icons/icon.png
         dest-filename: icon-512.png
     build-commands:
-      - ar -x "X3 Workout Tracker_0.1.0_amd64.deb"
+      - ar -x "X3 Workout Tracker_0.2.0_amd64.deb"
       - tar -xf data.tar.*
       - install -Dm755 usr/bin/x3-workout-tracker /app/bin/x3-workout-tracker
       - install -Dm644 com.x3workout.tracker.desktop /app/share/applications/com.x3workout.tracker.desktop

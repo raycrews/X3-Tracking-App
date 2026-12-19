@@ -35,3 +35,20 @@ flatpak run com.x3workout.tracker
 ```
 
 Generated `.flatpak` files should be uploaded to GitHub Releases rather than committed to the repository.
+
+## NAS shares
+
+For a share mounted in Files via SMB, the app may get a document-portal
+path with insufficient access to stage saves. If you trust the app with
+all your GVfs mounts, you can opt in for your user account.
+
+```bash
+flatpak override --user --filesystem=xdg-run/gvfs com.x3workout.tracker
+```
+
+Connect to the share in Files, restart the app, then use Open CSV.
+In the picker, press Ctrl+L and browse to the mount under
+`/run/user/<uid>/gvfs/`. Check the path in Settings > Workout CSV.
+Use a disposable copy on the share to test a change, wait for Saved,
+close and reopen the app, and verify the edit persisted.
+See [save safety](docs/data-safety.md) for recovery options.
